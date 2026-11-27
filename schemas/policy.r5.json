@@ -1,0 +1,207 @@
+{
+  "document_type": "target_policy",
+  "policy_version": "r5",
+  "document_status": "review_draft",
+  "import_format": null,
+  "domains": ["01", "02A", "03", "02B"],
+  "repositories": {
+    "ledger": "moretea-egg/linger-hq",
+    "ledger_content": ["state_summary", "controlled_evidence_refs"],
+    "business_repository_alias": "biz_repo"
+  },
+  "first_release": {
+    "scheduler": "DevScheduler",
+    "cli_pools": ["codex", "agy", "pi"],
+    "automatic_merge": false,
+    "automatic_deploy": false,
+    "scheduled_polling": false,
+    "wiki_bot_after_verified_trial": true
+  },
+  "routing": {
+    "router": "LocalRuleRouter",
+    "initial_mode": "shadow",
+    "shadow_can_dispatch": false,
+    "enable_requires_validation_and_authorization": true,
+    "deferred_router": "TypeSafe Choice",
+    "blocking_outcomes": ["conflict", "no_match", "unavailable", "needs_clarification"],
+    "blocking_status": "awaiting_human",
+    "allow_full_tool_set": false,
+    "handoff_domain": "03",
+    "allow_cross_stage_dialogue": false,
+    "allow_cli_to_cli": false,
+    "implementation_flow": {
+      "first": "1",
+      "choose_one": ["2", "3"],
+      "then": ["4A", "4B", "5"]
+    },
+    "stages": {
+      "1": {"domain": "02A", "worker_cli": "codex", "role": "spec_review", "access": "read_only"},
+      "2": {"domain": "02A", "worker_cli": "agy", "role": "frontend_implementation", "access": "scoped_write"},
+      "3": {"domain": "02A", "worker_cli": "pi", "role": "regular_implementation", "access": "scoped_write"},
+      "4A": {"domain": "02B", "worker_cli": "agy", "role": "test_author_or_fixer", "access": "scoped_write", "fresh_session": true},
+      "4B": {"domain": "02B", "worker_cli": null, "role": "deterministic_test", "executor": "Runner", "model_calls": 0},
+      "5": {"domain": "02B", "worker_cli": null, "role": "acceptance_review", "access": "read_only", "fresh_session": true}
+    },
+    "code_analysis": {
+      "host": "Mac Studio",
+      "account": "linger",
+      "headless": true,
+      "read_only": true,
+      "required_for": ["new_repository", "architecture_change_pr_before_acceptance"],
+      "reviewer_cli": "codex",
+      "frontend_excerpt_stage": "2",
+      "never_inject_into": ["pi"]
+    }
+  },
+  "pools": {
+    "codex": {
+      "stages": ["1", "5"],
+      "native_session": true,
+      "shared_launch_lock_key": "CODEX_HOME"
+    },
+    "agy": {
+      "stages": ["2", "4A"],
+      "scope": "runner_managed_only",
+      "max_active_total": 4,
+      "serialize_per_ticket": true,
+      "serialize_per_session": true,
+      "hold_slot_until_exit_proven": true,
+      "launch_argv": ["agy", "acp"],
+      "transport": "stdio_json_rpc",
+      "environment_mode": "allowlist",
+      "set_environment": {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+      "drop_inherited_environment": ["GEMINI_API_KEY", "GOOGLE_*"],
+      "identity": "authorized_official_local_login",
+      "prohibited_actions": ["oauth_extraction", "oauth_proxy", "logout", "switch_account", "automatic_api_fallback"],
+      "explicit_failure_notice": "Failed to rebuild agent:",
+      "interaction_prefix": "interaction_",
+      "human_interaction_status": "awaiting_human",
+      "auto_allow_unknown_interaction": false,
+      "human_receipt_binding": ["ticket_id", "stage", "execution_role", "run_id", "original_interaction_request"]
+    },
+    "pi": {
+      "stages": ["3"],
+      "native_session": true,
+      "provider": "local_kapitsa",
+      "target_default_service_slots": 4,
+      "effective_slots_source": "preflight_and_current_capacity"
+    }
+  },
+  "runner": {
+    "required": true,
+    "enforcement": ["role_and_call_type", "normalized_argument_allowlist", "filesystem_sandbox", "process_permissions"],
+    "allow_arbitrary_shell": false,
+    "allow_redirection": false,
+    "cli_watchdog_no_valid_frame_seconds": 120,
+    "max_active_runs_per_ticket": 1,
+    "atomic_admission": ["request_record", "worktree_lease", "port_ownership", "slot_ownership_if_applicable"],
+    "require_exit_proof_for": ["redispatch", "release_running_slot", "cleanup", "port_reuse"],
+    "unproven_stop": {
+      "liveness": "unverifiable",
+      "status": "frozen",
+      "retain": ["worktree_lease", "port_ownership", "pool_slot"],
+      "block": ["new_worktree_writes", "redispatch", "cleanup", "port_reuse"],
+      "escalate_to": "Jiachen"
+    }
+  },
+  "isolation": {
+    "unique_per_ticket": ["branch", "worktree", "cwd", "port"],
+    "env_files": {"pattern": ".env*", "mode": "apfs_cow_private", "fallback": null, "allow_in_evidence_or_ledger": false},
+    "dependency_sharing": "safe_cache_only",
+    "workspace_trust": "authorized_normalized_worktree_only",
+    "allow_forced_worktree_removal": false,
+    "dirty_worktree": "retain_for_human"
+  },
+  "state": {
+    "record_fields": [
+      "ticket_id", "repo_path", "worktree_path", "worktree_port",
+      "stage", "execution_role", "run_id", "worker_cli", "model", "session_ref",
+      "spec_version", "commit_sha", "candidate_sha", "chunk_refs", "evidence_paths",
+      "request_id", "payload_hash", "authorization_ref", "status", "liveness",
+      "process_ref", "lease_ref", "exit_proof_ref",
+      "infra_failure_count", "fix_round_count", "fault_ref", "fix_round_ref"
+    ],
+    "liveness_values": ["not_started", "running", "exit_proven", "unverifiable"],
+    "initial_status": "queued",
+    "allowed_status_transitions": {
+      "queued": ["running", "awaiting_human", "frozen", "paused"],
+      "running": ["awaiting_human", "frozen", "retry_pending", "fix_pending", "queued", "paused", "ready_for_close_review"],
+      "awaiting_human": ["queued", "running", "frozen", "retry_pending", "paused", "ready_for_close_review"],
+      "frozen": ["retry_pending", "paused"],
+      "retry_pending": ["queued", "paused"],
+      "fix_pending": ["queued", "paused"],
+      "paused": ["queued"],
+      "ready_for_close_review": ["queued", "paused", "closed"],
+      "closed": []
+    },
+    "idempotency": {
+      "same_request_same_hash": "return_existing_state",
+      "same_request_different_hash": "reject",
+      "actual_retry_requires": ["fresh_authorization", "new_request_id", "prior_exit_proof_ref"],
+      "ledger_replay": "idempotent_state_summary_and_refs"
+    },
+    "session_binding": ["ticket_id", "stage", "execution_role", "run_id"],
+    "counters": {
+      "infra_failure_count": {
+        "scope": "ticket",
+        "dedup_ref": "fault_ref",
+        "trip_at": 3,
+        "status_with_proven_exit": "paused"
+      },
+      "fix_round_count": {
+        "scope": "ticket",
+        "dedup_ref": "fix_round_ref",
+        "max_rounds": 3,
+        "initial_red_is_round": false,
+        "infra_failure_is_round": false,
+        "limit_with_red": "paused"
+      }
+    }
+  },
+  "acceptance": {
+    "stage_4b": {
+      "required_raw_record": ["commit_sha", "environment", "command", "exit_code", "raw_logs"],
+      "visual_evidence": "when_required_by_spec",
+      "playwright": {"headless": true, "dedicated_profile": true, "dedicated_port": true, "allow_daily_chrome_or_desktop": false}
+    },
+    "repair_control": {
+      "isolation_required": true,
+      "must_keep_test_unchanged": true,
+      "without_fix": "same_business_assertion_fails",
+      "with_fix": "passes",
+      "allow_core_mock": false,
+      "allow_skipped_assertion": false,
+      "allow_startup_failure_as_red": false
+    },
+    "stage_5": {
+      "exclude_author_family_union_of": ["implementation", "4A"],
+      "forced_worker_cli_by_implementation_stage": {"2": "codex"},
+      "require_4a_test_review": true,
+      "require_same_sha_as_4b": true,
+      "require_raw_evidence": true,
+      "no_eligible_reviewer": "escalate",
+      "physical_device_check": "authorized_exclusive_serial_only"
+    },
+    "github_actions": {
+      "only_when_ready_to_merge_into": "main",
+      "requires_approval_and_applicability": true,
+      "require_before_close_review_if_specified": true,
+      "clean_environment": true,
+      "can_replace_4b_or_5": false
+    },
+    "close": {
+      "from": "ready_for_close_review",
+      "to": "closed",
+      "requires": ["current_spec_version", "current_commit_sha", "gate_evidence", "jiachen_confirmation", "authorized_human_close_receipt"],
+      "pr_merge_is_acceptance": false,
+      "bot_may_close": false
+    }
+  },
+  "trial": {
+    "status": "not_run",
+    "case_ids": [
+      "R5-01", "R5-02", "R5-03", "R5-04", "R5-05", "R5-06", "R5-07", "R5-08", "R5-09",
+      "R5-10", "R5-11", "R5-12", "R5-13", "R5-14", "R5-15", "R5-16", "R5-17"
+    ]
+  }
+}

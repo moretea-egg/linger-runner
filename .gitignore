@@ -1,0 +1,22 @@
+# Compiled binaries
+/linger-runner
+/linger-runner-m0-check
+bin/
+dist/
+
+# SQLite databases and WAL sidecars
+*.db
+*.db-wal
+*.db-shm
+
+# Temporary and runtime artifacts
+tmp/
+run-ctl/
+locks/
+
+# Coverage and test artifacts
+*.out
+coverage.html
+
+# OS metadata
+.DS_Store
