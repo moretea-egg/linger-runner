@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -111,8 +113,42 @@ func TestCLIVersionInitDBPreflightStatusAndStubs(t *testing.T) {
 		}
 	}
 
-	// 6. M1/M2 not_implemented stubs
-	for _, cmd := range []string{"route-shadow", "admit-and-run", "submit-human-receipt", "run-4b", "close-gate"} {
+	// 6. status --pool returns pool snapshot
+	out.Reset()
+	if code := cli.Run(ctx, []string{"status", "--home", homeDir, "--pool"}, &out, &errBuf); code != 0 {
+		t.Fatalf("status --pool exited %d: %s", code, out.String())
+	}
+	var poolResp struct {
+		Status string `json:"status"`
+		Pool   struct {
+			ACPPoolSlots []any `json:"acp_pool_slots"`
+		} `json:"pool"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &poolResp); err != nil {
+		t.Fatalf("invalid status --pool JSON: %v", err)
+	}
+	if poolResp.Status != "ok" || len(poolResp.Pool.ACPPoolSlots) != 4 {
+		t.Fatalf("unexpected status --pool payload: %s", out.String())
+	}
+
+	// 7. recover resolves intent_recorded run from step 5 cleanly to not_started_confirmed
+	out.Reset()
+	if code := cli.Run(ctx, []string{"recover", "--home", homeDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("recover exited %d: %s", code, out.String())
+	}
+	var recResp struct {
+		OK      bool             `json:"ok"`
+		Actions []map[string]any `json:"actions"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &recResp); err != nil {
+		t.Fatalf("invalid recover JSON: %v", err)
+	}
+	if !recResp.OK || len(recResp.Actions) != 1 || recResp.Actions[0]["proof_kind"] != "not_started_confirmed" {
+		t.Fatalf("unexpected recover payload: %s", out.String())
+	}
+
+	// 8. M2 not_implemented stubs
+	for _, cmd := range []string{"route-shadow", "run-4b", "sync-ledger", "close-gate"} {
 		out.Reset()
 		code := cli.Run(ctx, []string{cmd, "--input-file", "/tmp/unused.json"}, &out, &errBuf)
 		if code == 0 {
@@ -122,8 +158,92 @@ func TestCLIVersionInitDBPreflightStatusAndStubs(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &stubResp); err != nil {
 			t.Fatalf("stub %s invalid JSON: %v", cmd, err)
 		}
-		if stubResp["code"] != "not_implemented" {
-			t.Fatalf("stub %s code=%v, want not_implemented", cmd, stubResp["code"])
+		if stubResp["code"] != "not_implemented" || stubResp["milestone"] != "M2" {
+			t.Fatalf("stub %s resp=%v, want not_implemented M2", cmd, stubResp)
 		}
+	}
+}
+
+func TestCLIAdmitAndRunQueuedAndVerifyExit(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "runner-home")
+
+	var out, errBuf bytes.Buffer
+	if code := cli.Run(ctx, []string{"init-db", "--home", homeDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("init-db failed: %s", out.String())
+	}
+
+	// Occupy all 4 ACP pool slots via store so the 5th admit-and-run returns queued_for_acp_pool.
+	store, err := state.OpenStore(ctx, filepath.Join(homeDir, "state.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	var firstRunID string
+	for i := 1; i <= 4; i++ {
+		res, aErr := store.Admit(ctx, state.DispatchRequest{
+			RequestID:         fmt.Sprintf("req_cli_slot_%d", i),
+			CallerFingerprint: "test",
+			TicketID:          fmt.Sprintf("HQ-CLI-SLOT-%d", i),
+			Stage:             "2",
+			ExecutionRole:     "frontend_implementation",
+			WorkerCLI:         "agy",
+			AuthorizationRef:  fmt.Sprintf("auth_cli_slot_%d", i),
+			SpecVersion:       "v1",
+			CommitSHA:         "1111111111111111111111111111111111111111",
+			RepoPath:          "/tmp/repo",
+			WorktreePath:      filepath.Join(tmp, fmt.Sprintf("wt-%d", i)),
+		})
+		if aErr != nil {
+			_ = store.Close()
+			t.Fatalf("Admit slot %d: %v", i, aErr)
+		}
+		if i == 1 {
+			firstRunID = res.RunID
+		}
+	}
+	_ = store.Close()
+
+	dispatchFile := filepath.Join(tmp, "dispatch5.json")
+	payload, _ := json.Marshal(map[string]any{
+		"request_id":         "req_cli_slot_5",
+		"caller_fingerprint": "test",
+		"ticket_id":          "HQ-CLI-SLOT-5",
+		"stage":              "4A",
+		"execution_role":     "test_author_or_fixer",
+		"worker_cli":         "agy",
+		"authorization_ref":  "auth_cli_slot_5",
+		"spec_version":       "v1",
+		"commit_sha":         "1111111111111111111111111111111111111111",
+		"repo_path":          "/tmp/repo",
+		"worktree_path":      filepath.Join(tmp, "wt-5"),
+	})
+	if err := os.WriteFile(dispatchFile, payload, 0o600); err != nil {
+		t.Fatalf("write dispatch5.json: %v", err)
+	}
+
+	out.Reset()
+	if code := cli.Run(ctx, []string{"admit-and-run", "--home", homeDir, "--input-file", dispatchFile}, &out, &errBuf); code != 0 {
+		t.Fatalf("admit-and-run exited %d: %s", code, out.String())
+	}
+	var qResp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &qResp); err != nil {
+		t.Fatalf("decode queued JSON: %v", err)
+	}
+	if qResp["status"] != "queued_for_acp_pool" || qResp["queued"] != true {
+		t.Fatalf("expected queued_for_acp_pool, got %v", qResp)
+	}
+
+	// verify-exit on firstRunID (intent_recorded) proves not_started_confirmed cleanly.
+	out.Reset()
+	if code := cli.Run(ctx, []string{"verify-exit", "--home", homeDir, "--run-id", firstRunID}, &out, &errBuf); code != 0 {
+		t.Fatalf("verify-exit exited %d: %s", code, out.String())
+	}
+	var veResp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &veResp); err != nil {
+		t.Fatalf("decode verify-exit JSON: %v", err)
+	}
+	if veResp["proof_kind"] != "not_started_confirmed" || veResp["liveness"] != "exit_proven" {
+		t.Fatalf("unexpected verify-exit payload: %v", veResp)
 	}
 }

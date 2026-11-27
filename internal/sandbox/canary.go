@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -124,6 +125,61 @@ func GenerateStrictReadOnlyProfile(bizRepo, worktree, artifactsRoot, runTmpDir, 
 	fmt.Fprintf(&b, "(allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\") (subpath %q) (subpath %q))\n", canonTmp, canonState)
 	fmt.Fprintf(&b, "(deny file-write* (subpath %q) (subpath %q) (subpath %q))\n", canonRepo, canonWT, canonArtifacts)
 	return b.String(), nil
+}
+
+// GenerateScopedWriteProfile builds the RFC §4.2 Profile B Seatbelt profile for authorized
+// write roles (Stage 2 agy, Stage 3 pi, Stage 4A agy), permitting writes strictly within
+// the ticket's isolated worktree (excluding .git metadata/hooks) and runTmpDir.
+func GenerateScopedWriteProfile(runnerHome, bizRepo, allWorktreesRoot, ticketWorktree, runTmpDir string) (string, error) {
+	resolve := func(p string) (string, error) {
+		c, err := isolation.CanonicalPathAllowMissingLeaf(p)
+		if err != nil {
+			return "", err
+		}
+		if err := validateSBPLLiteralPath(c); err != nil {
+			return "", err
+		}
+		return c, nil
+	}
+
+	canonHome, err := resolve(runnerHome)
+	if err != nil {
+		return "", fmt.Errorf("runnerHome: %w", err)
+	}
+	canonRepo, err := resolve(bizRepo)
+	if err != nil {
+		return "", fmt.Errorf("bizRepo: %w", err)
+	}
+	canonWorktrees, err := resolve(allWorktreesRoot)
+	if err != nil {
+		return "", fmt.Errorf("allWorktreesRoot: %w", err)
+	}
+	canonTicketWT, err := resolve(ticketWorktree)
+	if err != nil {
+		return "", fmt.Errorf("ticketWorktree: %w", err)
+	}
+	canonTmp, err := resolve(runTmpDir)
+	if err != nil {
+		return "", fmt.Errorf("runTmpDir: %w", err)
+	}
+
+	wtRegex := regexp.QuoteMeta(canonTicketWT) + `/\.git(/hooks|/config|$)`
+
+	var b strings.Builder
+	b.WriteString("(version 1)\n")
+	b.WriteString("(allow default)\n")
+	fmt.Fprintf(&b, "(deny file-write* (subpath %q) (subpath %q) (subpath %q))\n", canonHome, canonRepo, canonWorktrees)
+	fmt.Fprintf(&b, "(allow file-write* (subpath %q) (subpath %q))\n", canonTicketWT, canonTmp)
+	fmt.Fprintf(&b, "(deny file-write* (regex #\"^%s\"))\n", wtRegex)
+	return b.String(), nil
+}
+
+// WrapWithSeatbelt wraps a validated command invocation with /usr/bin/sandbox-exec -p <profile>.
+func WrapWithSeatbelt(profile, bin string, args []string) (string, []string) {
+	wrapped := make([]string, 0, len(args)+3)
+	wrapped = append(wrapped, "-p", profile, bin)
+	wrapped = append(wrapped, args...)
+	return SandboxExecPath, wrapped
 }
 
 // RunSeatbeltCanary runs the live macOS Seatbelt read-only probe inside os.TempDir()
